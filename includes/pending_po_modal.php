@@ -1,204 +1,6 @@
 <?php
 // Pre-fetch pending POs in PHP so modal renders immediately without waiting or failing if JS is delayed
-if (!function_exists('normalize_target_date_val')) {
-    function normalize_target_date_val($date_str) {
-        $date_str = trim((string)$date_str);
-        if (empty($date_str) || $date_str == '0000-00-00') return null;
-        if (preg_match('/^0+([1-9]\d)-(\d{2})-(\d{2})$/', $date_str, $m)) {
-            $date_str = '20' . $m[1] . '-' . $m[2] . '-' . $m[3];
-        } elseif (preg_match('/^260(\d{2})-(\d{2})-(\d{2})$/', $date_str, $m)) {
-            $date_str = '20' . $m[1] . '-' . $m[2] . '-' . $m[3];
-        }
-        $ts = strtotime($date_str);
-        return ($ts !== false && $ts > 0) ? date('Y-m-d', $ts) : null;
-    }
-}
-
-if (!function_exists('get_pending_pos_data')) {
-    function get_pending_pos_data($dbc) {
-        $today = date('Y-m-d');
-        $today_ts = strtotime($today);
-
-        $sql = "
-            SELECT 
-                p.po_id,
-                p.po_partypo,
-                p.po_customer,
-                p.po_customer_name,
-                p.po_date,
-                p.po_targetdate,
-                p.po_remarks,
-                c.customer_name,
-                poi.po_item_id,
-                poi.product_id,
-                prod.product_name,
-                poi.quantity AS ordered_qty,
-                SUM(COALESCE(oitem.quantity, 0)) AS delivered_qty
-            FROM purchase_order p
-            LEFT JOIN customers c ON c.customer_id = p.po_customer
-            INNER JOIN purchase_order_item poi ON p.po_id = poi.po_id
-            LEFT JOIN orders o ON p.po_partypo = o.party_po AND (o.customer_account = p.po_customer OR p.po_customer IS NULL OR p.po_customer = 0)
-            LEFT JOIN order_item oitem ON o.order_id = oitem.order_id AND poi.product_id = oitem.product_id
-            LEFT JOIN product prod ON prod.product_id = poi.product_id
-            GROUP BY p.po_id, poi.po_item_id, poi.product_id, prod.product_name, poi.quantity
-            ORDER BY p.po_id DESC
-        ";
-
-        $res = @mysqli_query($dbc, $sql);
-        if (!$res) {
-            return [
-                'status' => 'error',
-                'message' => @mysqli_error($dbc),
-                'today' => $today,
-                'today_formatted' => date('d/m/Y', $today_ts),
-                'counts' => ['total' => 0, 'today' => 0, 'overdue' => 0, 'soon' => 0, 'upcoming' => 0, 'nodate' => 0],
-                'pos' => []
-            ];
-        }
-
-        $pos_map = [];
-        while ($r = mysqli_fetch_assoc($res)) {
-            $pId = (int)$r['po_id'];
-            if (!isset($pos_map[$pId])) {
-                $norm_date = normalize_target_date_val($r['po_targetdate']);
-                $days_diff = null;
-                $status = 'nodate';
-                $status_label = 'No Target Date';
-                $badge_class = 'badge-secondary';
-                $days_text = 'No Date';
-
-                if ($norm_date) {
-                    $target_ts = strtotime($norm_date);
-                    $days_diff = (int)round(($target_ts - $today_ts) / 86400);
-
-                    if ($days_diff < 0) {
-                        $status = 'overdue';
-                        $status_label = 'DATE OVER';
-                        $days_text = abs($days_diff) . 'd ago';
-                        $badge_class = 'badge-danger';
-                    } elseif ($days_diff === 0) {
-                        $status = 'today';
-                        $status_label = 'DUE TODAY';
-                        $days_text = 'Today (' . date('d/m/Y', $target_ts) . ')';
-                        $badge_class = 'badge-warning text-dark font-weight-bold';
-                    } elseif ($days_diff <= 3) {
-                        $status = 'soon';
-                        $status_label = 'DUE SOON';
-                        $days_text = 'Due in ' . $days_diff . 'd';
-                        $badge_class = 'badge-info';
-                    } elseif ($days_diff <= 7) {
-                        $status = 'soon';
-                        $status_label = 'THIS WEEK';
-                        $days_text = 'Due in ' . $days_diff . 'd';
-                        $badge_class = 'badge-primary';
-                    } else {
-                        $status = 'upcoming';
-                        $status_label = 'UPCOMING';
-                        $days_text = 'In ' . $days_diff . 'd';
-                        $badge_class = 'badge-light border';
-                    }
-                }
-
-                $cust_name = !empty($r['customer_name']) ? $r['customer_name'] : (!empty($r['po_customer_name']) ? $r['po_customer_name'] : 'Customer #' . $r['po_customer']);
-                $formatted_po_date = (!empty($r['po_date']) && $r['po_date'] != '0000-00-00') ? date('d/m/Y', strtotime($r['po_date'])) : 'N/A';
-
-                $pos_map[$pId] = [
-                    'po_id' => $pId,
-                    'party_po' => (string)$r['po_partypo'],
-                    'customer_id' => $r['po_customer'],
-                    'customer_name' => $cust_name,
-                    'po_date' => $r['po_date'],
-                    'formatted_po_date' => $formatted_po_date,
-                    'raw_targetdate' => $r['po_targetdate'],
-                    'target_date' => $norm_date,
-                    'formatted_target_date' => $norm_date ? date('d/m/Y', strtotime($norm_date)) : 'N/A',
-                    'days_diff' => $days_diff,
-                    'status' => $status,
-                    'status_label' => $status_label,
-                    'days_text' => $days_text,
-                    'badge_class' => $badge_class,
-                    'remarks' => $r['po_remarks'] ?? '',
-                    'total_ordered' => 0,
-                    'total_delivered' => 0,
-                    'total_remaining' => 0,
-                    'items' => [],
-                    'has_pending' => false
-                ];
-            }
-
-            $ord = (float)$r['ordered_qty'];
-            $del = (float)$r['delivered_qty'];
-            $rem = max(0, $ord - $del);
-
-            $pos_map[$pId]['items'][] = [
-                'product_id' => (int)$r['product_id'],
-                'product_name' => !empty($r['product_name']) ? $r['product_name'] : 'Product #' . $r['product_id'],
-                'ordered_qty' => $ord,
-                'delivered_qty' => $del,
-                'remaining_qty' => $rem,
-                'is_completed' => ($rem <= 0)
-            ];
-            $pos_map[$pId]['total_ordered'] += $ord;
-            $pos_map[$pId]['total_delivered'] += $del;
-            $pos_map[$pId]['total_remaining'] += $rem;
-            if ($rem > 0) {
-                $pos_map[$pId]['has_pending'] = true;
-            }
-        }
-
-        // Filter pending POs
-        $pending_pos = array_values(array_filter($pos_map, function($p) {
-            return $p['has_pending'] && $p['total_remaining'] > 0;
-        }));
-
-        // Calculate delivery percent
-        foreach ($pending_pos as &$p) {
-            $p['delivery_percent'] = ($p['total_ordered'] > 0) 
-                ? round(($p['total_delivered'] / $p['total_ordered']) * 100, 1) 
-                : 0;
-        }
-        unset($p);
-
-        // Default sort: Due Today -> Date Over -> Upcoming -> No date
-        usort($pending_pos, function($a, $b) {
-            $getGroup = function($p) {
-                if ($p['status'] === 'today') return 1;
-                if ($p['status'] === 'overdue') return 2;
-                if ($p['days_diff'] !== null && $p['days_diff'] > 0) return 3;
-                return 4;
-            };
-            $ga = $getGroup($a);
-            $gb = $getGroup($b);
-            if ($ga !== $gb) return $ga - $gb;
-            if ($ga === 1) return $b['po_id'] - $a['po_id'];
-            if ($ga === 2) return $b['days_diff'] - $a['days_diff'];
-            if ($ga === 3) return $a['days_diff'] - $b['days_diff'];
-            return $b['po_id'] - $a['po_id'];
-        });
-
-        $counts = [
-            'total' => count($pending_pos),
-            'today' => 0,
-            'overdue' => 0,
-            'soon' => 0,
-            'upcoming' => 0,
-            'nodate' => 0
-        ];
-        foreach ($pending_pos as $p) {
-            if (isset($counts[$p['status']])) {
-                $counts[$p['status']]++;
-            }
-        }
-
-        return [
-            'status' => 'success',
-            'today' => $today,
-            'today_formatted' => date('d/m/Y', $today_ts),
-            'counts' => $counts,
-            'pos' => $pending_pos
-        ];
-    }
-}
+require_once __DIR__ . '/pending_po_helper.php';
 
 if (!function_exists('render_pending_po_cards_html')) {
     function render_pending_po_cards_html($pos) {
@@ -296,6 +98,9 @@ if (!function_exists('render_pending_po_cards_html')) {
                     <i class="fe fe-chevron-down mr-1"></i><span>Items (' . $itemCount . ')</span>
                   </button>
                   <div class="d-flex align-items-center" style="gap: 3px;">
+                    <button type="button" class="btn btn-xs btn-outline-danger py-0 px-1.5" style="font-size: 11px; height: 22px; cursor: pointer;" onclick="window.removePendingPO(' . (int)$p['po_id'] . ', event)" title="Remove PO from pending list">
+                      <i class="fe fe-x-circle mr-0.5"></i>Remove
+                    </button>
                     <a href="print_po.php?id=' . $p['po_id'] . '" target="_blank" class="btn btn-xs btn-outline-secondary py-0 px-1.5" style="font-size: 11px; height: 22px;" title="Print Purchase Order">
                       <i class="fe fe-printer mr-0.5"></i>Print
                     </a>
@@ -344,18 +149,24 @@ $initialPendingData = isset($dbc) ? get_pending_pos_data($dbc) : [
     'today' => date('Y-m-d'),
     'today_formatted' => date('d/m/Y'),
     'counts' => ['total' => 0, 'today' => 0, 'overdue' => 0, 'soon' => 0, 'upcoming' => 0, 'nodate' => 0],
-    'pos' => []
+    'pos' => [],
+    'hidden_pos' => [],
+    'hidden_count' => 0
 ];
 
 $initTotal = $initialPendingData['counts']['total'] ?? 0;
 $initToday = $initialPendingData['counts']['today'] ?? 0;
 $initOverdue = $initialPendingData['counts']['overdue'] ?? 0;
 $initUpcoming = ($initialPendingData['counts']['soon'] ?? 0) + ($initialPendingData['counts']['upcoming'] ?? 0);
+$initHiddenCount = $initialPendingData['hidden_count'] ?? 0;
 $initTodayFormatted = $initialPendingData['today_formatted'] ?? date('d/m/Y');
 ?>
 
 <!-- Pending POs Side Modal (Drawer) -->
 <style>
+  .swal2-container {
+    z-index: 2000 !important;
+  }
   /* Sleek Compact Styles for Pending POs Drawer */
   .modal.fade.modal-slide .modal-dialog.modal-dialog-slide-po {
     width: 500px;
@@ -743,9 +554,17 @@ $initTodayFormatted = $initialPendingData['today_formatted'] ?? date('d/m/Y');
 
       <!-- Modal Footer -->
       <div class="po-drawer-footer d-flex align-items-center justify-content-between">
-        <small class="text-muted" id="po-drawer-footer-count" style="font-size: 11px;">
-          Showing <strong><?=$initTotal?></strong> pending orders
-        </small>
+        <div class="d-flex align-items-center flex-wrap" style="gap: 6px;">
+          <small class="text-muted" id="po-drawer-footer-count" style="font-size: 11px;">
+            Showing <strong><?=$initTotal?></strong> pending orders
+          </small>
+          <span id="po-removed-toggle-wrap" class="<?=$initHiddenCount > 0 ? 'd-inline-flex' : 'd-none'?> align-items-center" style="font-size: 11px;">
+            <span class="text-muted mr-1">•</span>
+            <a href="#" id="btn-toggle-removed-pos" class="text-muted" style="text-decoration: underline;" onclick="window.toggleRemovedPOsView(event)" title="View or restore removed POs">
+              Removed (<span id="po-removed-count"><?=$initHiddenCount?></span>)
+            </a>
+          </span>
+        </div>
         <button type="button" class="btn btn-xs btn-secondary py-0.5 px-2.5" data-dismiss="modal" style="font-size: 11px;">Close</button>
       </div>
 
@@ -766,10 +585,12 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
   // Global State Store
   window.PO_DRAWER = window.PO_DRAWER || {
     poData: (window.INITIAL_PENDING_POS && window.INITIAL_PENDING_POS.pos) ? window.INITIAL_PENDING_POS.pos : [],
+    hiddenPos: (window.INITIAL_PENDING_POS && window.INITIAL_PENDING_POS.hidden_pos) ? window.INITIAL_PENDING_POS.hidden_pos : [],
     activeFilter: 'all',
     activeSort: 'nearest',
     searchQuery: '',
     allExpanded: false,
+    showingRemoved: false,
     isFetching: false
   };
 
@@ -906,21 +727,52 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
 
   // 3. RENDER PO CARDS
   window.renderPOCards = function() {
-    var poData = window.PO_DRAWER.poData || [];
-    var filtered = filterPOs(poData);
+    var showingRemoved = !!window.PO_DRAWER.showingRemoved;
+    var poData = showingRemoved ? (window.PO_DRAWER.hiddenPos || []) : (window.PO_DRAWER.poData || []);
+    var filtered = showingRemoved
+      ? (window.PO_DRAWER.searchQuery
+          ? (function() {
+              var prevFilter = window.PO_DRAWER.activeFilter;
+              window.PO_DRAWER.activeFilter = 'all';
+              var res = filterPOs(poData);
+              window.PO_DRAWER.activeFilter = prevFilter;
+              return res;
+            })()
+          : poData.slice())
+      : filterPOs(poData);
     var sorted = sortPOs(filtered, window.PO_DRAWER.activeSort || 'nearest');
     var container = document.getElementById('po-cards-container');
     var footerCount = document.getElementById('po-drawer-footer-count');
     var allExpanded = window.PO_DRAWER.allExpanded;
 
     if (footerCount) {
-      footerCount.innerHTML = 'Showing <strong>' + sorted.length + '</strong> of ' + poData.length + ' pending orders';
+      if (showingRemoved) {
+        footerCount.innerHTML = 'Showing <strong>' + sorted.length + '</strong> removed order' + (sorted.length === 1 ? '' : 's');
+      } else {
+        footerCount.innerHTML = 'Showing <strong>' + sorted.length + '</strong> of ' + poData.length + ' pending orders';
+      }
     }
 
     if (!container) return;
 
+    var removedBanner = '';
+    if (showingRemoved) {
+      removedBanner =
+        '<div class="alert alert-secondary py-1.5 px-2.5 small mb-2 d-flex align-items-center justify-content-between" style="border-radius: 4px; font-size: 11px;">' +
+          '<span><i class="fe fe-eye-off mr-1"></i><strong>Removed POs</strong> (hidden from pending list)</span>' +
+          '<button type="button" class="btn btn-xs btn-primary py-0 px-2" style="font-size: 10.5px;" onclick="window.toggleRemovedPOsView(event)">Back to Pending</button>' +
+        '</div>';
+    }
+
     if (!sorted.length) {
-      if (poData.length === 0) {
+      if (showingRemoved) {
+        container.innerHTML = removedBanner +
+          '<div class="text-center py-4 text-muted">' +
+            '<i class="fe fe-check-circle fe-24 text-success mb-2 d-block"></i>' +
+            '<h6 class="font-weight-bold mb-1" style="font-size: 13px;">No Removed POs</h6>' +
+            '<small>No purchase orders are currently hidden from this list.</small>' +
+          '</div>';
+      } else if (poData.length === 0) {
         container.innerHTML =
           '<div class="text-center py-4 text-muted">' +
             '<i class="fe fe-check-circle fe-24 text-success mb-2 d-block"></i>' +
@@ -940,7 +792,7 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
       return;
     }
 
-    var html = '';
+    var html = removedBanner;
 
     sorted.forEach(function(p) {
       var statusClass = 'status-' + (p.status || 'upcoming');
@@ -1031,6 +883,13 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
                 '<span>' + (isCollapsed ? 'Items (' + itemCount + ')' : 'Hide') + '</span>' +
               '</button>' +
               '<div class="d-flex align-items-center" style="gap: 3px;">' +
+                (showingRemoved
+                  ? '<button type="button" class="btn btn-xs btn-outline-success py-0 px-1.5" style="font-size: 11px; height: 22px; cursor: pointer;" onclick="window.restorePendingPO(' + p.po_id + ', event)" title="Restore PO back to pending list">' +
+                      '<i class="fe fe-rotate-ccw mr-0.5"></i>Restore' +
+                    '</button>'
+                  : '<button type="button" class="btn btn-xs btn-outline-danger py-0 px-1.5" style="font-size: 11px; height: 22px; cursor: pointer;" onclick="window.removePendingPO(' + p.po_id + ', event)" title="Remove PO from pending list">' +
+                      '<i class="fe fe-x-circle mr-0.5"></i>Remove' +
+                    '</button>') +
                 '<a href="print_po.php?id=' + p.po_id + '" target="_blank" class="btn btn-xs btn-outline-secondary py-0 px-1.5" style="font-size: 11px; height: 22px;" title="Print Purchase Order">' +
                   '<i class="fe fe-printer mr-0.5"></i>Print' +
                 '</a>' +
@@ -1169,6 +1028,14 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
     }
 
     window.PO_DRAWER.activeFilter = filterType || 'all';
+    if (window.PO_DRAWER.showingRemoved) {
+      window.PO_DRAWER.showingRemoved = false;
+      var remLinkEl = document.getElementById('btn-toggle-removed-pos');
+      var hiddenCount = (window.PO_DRAWER.hiddenPos || []).length;
+      if (remLinkEl) {
+        remLinkEl.innerHTML = 'Removed (<span id="po-removed-count">' + hiddenCount + '</span>)';
+      }
+    }
 
     // Highlight active chip
     var chips = document.querySelectorAll('.po-filter-chip');
@@ -1268,6 +1135,28 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
       if (navDot) navDot.style.display = 'none';
     }
 
+    // Removed count footer toggle
+    var hiddenCount = typeof resp.hidden_count === 'number' ? resp.hidden_count : (resp.hidden_pos ? resp.hidden_pos.length : 0);
+    var remWrap = document.getElementById('po-removed-toggle-wrap');
+    var remCountEl = document.getElementById('po-removed-count');
+    var remLinkEl = document.getElementById('btn-toggle-removed-pos');
+    if (remCountEl) remCountEl.textContent = hiddenCount;
+    if (remWrap) {
+      if (hiddenCount > 0) {
+        remWrap.classList.remove('d-none');
+        remWrap.classList.add('d-inline-flex');
+      } else {
+        remWrap.classList.remove('d-inline-flex');
+        remWrap.classList.add('d-none');
+        window.PO_DRAWER.showingRemoved = false;
+      }
+    }
+    if (remLinkEl) {
+      remLinkEl.innerHTML = window.PO_DRAWER.showingRemoved
+        ? 'Back to Pending'
+        : 'Removed (<span id="po-removed-count">' + hiddenCount + '</span>)';
+    }
+
     // Alert Banner in modal
     var banner = document.getElementById('po-summary-alert-banner');
     var alertText = document.getElementById('po-summary-alert-text');
@@ -1309,6 +1198,7 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
             var resp = JSON.parse(xhr.responseText);
             if (resp && resp.status === 'success') {
               window.PO_DRAWER.poData = resp.pos || [];
+              window.PO_DRAWER.hiddenPos = resp.hidden_pos || [];
               window.updatePOCountsAndBadges(resp);
               window.renderPOCards();
               if (typeof callback === 'function') callback();
@@ -1320,6 +1210,114 @@ window.INITIAL_PENDING_POS = <?=json_encode($initialPendingData)?>;
       }
     };
     xhr.send('get_pending_pos_modal=1');
+  };
+
+  // 11. REMOVE / RESTORE PO FROM PENDING LIST
+  function findPOById(poId) {
+    var list = (window.PO_DRAWER.poData || []).concat(window.PO_DRAWER.hiddenPos || []);
+    for (var i = 0; i < list.length; i++) {
+      if (Number(list[i].po_id) === Number(poId)) return list[i];
+    }
+    return null;
+  }
+
+  function showPOToolToast(icon, title) {
+    if (typeof Swal !== 'undefined') {
+      Swal.fire({
+        toast: true,
+        position: 'top-end',
+        icon: icon,
+        title: title,
+        showConfirmButton: false,
+        timer: 2000,
+        timerProgressBar: true
+      });
+    }
+  }
+
+  function sendPendingPOAction(actionParam, poId, btnElem) {
+    if (btnElem) btnElem.disabled = true;
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', getAjaxUrl(), true);
+    xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+    xhr.onreadystatechange = function() {
+      if (xhr.readyState === 4) {
+        if (btnElem) btnElem.disabled = false;
+        if (xhr.status === 200) {
+          try {
+            var resp = JSON.parse(xhr.responseText);
+            if (resp && resp.status === 'success') {
+              window.PO_DRAWER.poData = resp.pos || [];
+              window.PO_DRAWER.hiddenPos = resp.hidden_pos || [];
+              if ((resp.hidden_count || 0) === 0) {
+                window.PO_DRAWER.showingRemoved = false;
+              }
+              window.updatePOCountsAndBadges(resp);
+              window.renderPOCards();
+              showPOToolToast('success', actionParam === 'remove_pending_po' ? 'PO removed from pending list' : 'PO restored to pending list');
+              return;
+            }
+            var errMsg = (resp && resp.message) ? resp.message : 'Action failed.';
+            if (typeof Swal !== 'undefined') {
+              Swal.fire('Error', errMsg, 'error');
+            } else {
+              alert(errMsg);
+            }
+          } catch (err) {
+            console.error('Error parsing PO action JSON:', err);
+          }
+        }
+      }
+    };
+    xhr.send(actionParam + '=1&po_id=' + encodeURIComponent(poId));
+  }
+
+  window.removePendingPO = function(poId, e) {
+    if (e && e.stopPropagation) e.stopPropagation();
+    var btnElem = (e && e.currentTarget) ? e.currentTarget : null;
+    var po = findPOById(poId);
+    var poLabel = po && po.party_po ? 'PO# ' + po.party_po : 'this PO';
+
+    if (typeof Swal !== 'undefined') {
+      Swal.fire({
+        title: 'Remove ' + poLabel + '?',
+        text: 'This will remove it from the Pending POs list. The original Purchase Order record will NOT be deleted.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#dc3545',
+        cancelButtonColor: '#6c757d',
+        confirmButtonText: 'Yes, Remove',
+        cancelButtonText: 'Cancel'
+      }).then(function(result) {
+        if (result.isConfirmed) {
+          sendPendingPOAction('remove_pending_po', poId, btnElem);
+        }
+      });
+    } else if (window.confirm('Remove ' + poLabel + ' from the Pending POs list? (The original PO record will not be deleted.)')) {
+      sendPendingPOAction('remove_pending_po', poId, btnElem);
+    }
+  };
+
+  window.restorePendingPO = function(poId, e) {
+    if (e && e.stopPropagation) e.stopPropagation();
+    var btnElem = (e && e.currentTarget) ? e.currentTarget : null;
+    sendPendingPOAction('restore_pending_po', poId, btnElem);
+  };
+
+  window.toggleRemovedPOsView = function(e) {
+    if (e) {
+      try { e.preventDefault(); e.stopPropagation(); } catch (err) {}
+    }
+    window.PO_DRAWER.showingRemoved = !window.PO_DRAWER.showingRemoved;
+    var remLinkEl = document.getElementById('btn-toggle-removed-pos');
+    var hiddenCount = (window.PO_DRAWER.hiddenPos || []).length;
+    if (remLinkEl) {
+      remLinkEl.innerHTML = window.PO_DRAWER.showingRemoved
+        ? 'Back to Pending'
+        : 'Removed (<span id="po-removed-count">' + hiddenCount + '</span>)';
+    }
+    window.renderPOCards();
+    return false;
   };
 
   // Sync Bell Badge on startup
