@@ -6,6 +6,7 @@ if (!ob_get_level()) {
 include_once "db_connect.php";
 include_once "includes/functions.php";
 include_once "includes/code.php";
+include_once __DIR__ . "/../includes/license_check.php";
 
 $currentPage = basename(parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH) ?: ($_SERVER['SCRIPT_NAME'] ?? ''));
 $scriptName = basename($_SERVER['SCRIPT_NAME'] ?? '');

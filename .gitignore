@@ -3,6 +3,7 @@
 /.env.*
 !/.env.example
 /settings.txt
+/license.json
 
 # Runtime logs and backups
 error_log

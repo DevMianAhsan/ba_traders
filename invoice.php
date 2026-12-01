@@ -175,12 +175,13 @@ if (!empty($_REQUEST['edit_order_id'])) {
                  
            <tfoot>
               <tr>
+                <td colspan="2" class="border-none" ></td>
                 <td class="table-bordered"> Sub Total :</td>
                 <td class="table-bordered">
                   <span id="product_total_amount"><?=@$fetchOrder['total_amount']?></span>
                   <input type="hidden" name="total_amount" id="total_amount" value="<?=@$fetchOrder['total_amount']?>">
                 </td>
-                <td class="table-bordered"> <strong>Tax :</strong></td>
+                <!-- <td class="table-bordered"> <strong>Tax :</strong></td>
                 <td class="table-bordered" id="getDiscount">
                   <div class="form-group row mb-0 align-items-center">
                     <div class="col-sm-4">
@@ -196,7 +197,7 @@ if (!empty($_REQUEST['edit_order_id'])) {
                       <input onkeyup="getinvoiceTotal()" type="number" id="freight" class="form-control form-control-sm " placeholder="Freight" value="<?=@isset($fetchOrder['freight']) ? $fetchOrder['freight'] : ''?>" min="0" name="freight" >
                     </div>
                   </div>
-                </td>
+                </td> -->
               </tr>
               <tr>
                 <td colspan="2" class="border-none" ></td>

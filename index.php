@@ -1,6 +1,7 @@
 <?php 
 require_once 'php_action/db_connect.php';
 require_once 'includes/functions.php';
+require_once 'includes/license_check.php';
 
 if(isset($_SESSION['userId'])) {
   header('location: dashboard.php');  

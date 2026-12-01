@@ -26,6 +26,19 @@ $end_of_month= date('Y-m-t', strtotime($current_date));
         <div class="container-fluid">
           <div class="row justify-content-center">
             <div class="col-12">
+              <?php 
+              if (function_exists('get_license_days_remaining')) {
+                  $days_left = get_license_days_remaining();
+                  if ($days_left <= 30 && $days_left > 0) {
+                      $lic_data = load_license_data();
+                      echo "<div class='alert alert-warning alert-dismissible fade show shadow-sm' role='alert'>
+                              <i class='fe fe-alert-triangle mr-2'></i> 
+                              <strong>Subscription Notice:</strong> Your annual software plan will expire in <b>{$days_left} day(s)</b> on <b>" . date('d M, Y', strtotime($lic_data['expiry_date'])) . "</b>. Please contact <b>" . htmlspecialchars($lic_data['developer_name']) . " (" . htmlspecialchars($lic_data['developer_phone']) . ")</b> to renew your plan.
+                              <button type='button' class='close' data-dismiss='alert'><span>&times;</span></button>
+                            </div>";
+                  }
+              }
+              ?>
               <div class="row align-items-center mb-2">
                 <div class="col">
                   <h2 class="h5 page-title">Welcome!</h2>
@@ -330,8 +343,13 @@ $end_of_month= date('Y-m-t', strtotime($current_date));
                     </div>
                   </div>
                 </div>
+                <?php
+                  $credit_dues_summary = getPendingCustomerCreditDues($dbc, '30days');
+                  $pending_dues_sum = $credit_dues_summary['total'];
+                  $pending_customers = $credit_dues_summary['customers'];
+                ?>
                 <div class="col-md-6 col-xl-3 mb-4">
-                  <div class="card shadow border-0" onclick="window.location.href='dues_report.php'" style="cursor: pointer;" title="View Customer Receivables in Dues Report">
+                  <div class="card shadow border-0" onclick="window.location.href='credit_dues_report.php?credit_type=30days'" style="cursor: pointer;" title="View Customer Receivables in Credit Dues Report">
                     <div class="card-body">
                       <div class="row align-items-center">
                         <div class="col-3 text-center">
@@ -345,12 +363,6 @@ $end_of_month= date('Y-m-t', strtotime($current_date));
                             <div class="col-12">
                               <span class="h3 mr-2 mb-0">
                             <?php 
-                              $pending_dues_sum = 0;
-                              $q_all_custs = mysqli_query($dbc, "SELECT customer_id FROM customers WHERE customer_type = 'customer' AND customer_status = 1");
-                              while ($ac = mysqli_fetch_assoc($q_all_custs)) {
-                                $cb = getcustomerBlance($dbc, $ac['customer_id']);
-                                if ($cb >= 1.0) { $pending_dues_sum += $cb; }
-                              }
                               echo '<small class="text-muted" style="font-size: 15px;">Rs. </small>' . number_format($pending_dues_sum);
                              ?>
                           </span>
@@ -464,27 +476,13 @@ $end_of_month= date('Y-m-t', strtotime($current_date));
                   <div class="card shadow w-100 d-flex flex-column mb-0">
                     <div class="card-header bg-primary d-flex justify-content-between align-items-center py-3">
                       <strong class="text-white mb-0">Customer Pending Dues</strong>
-                      <a class="small text-white font-weight-bold" href="dues_report.php">View All Dues</a>
+                      <a class="small text-white font-weight-bold" href="credit_dues_report.php?credit_type=30days">View All Dues</a>
                     </div>
                     <div class="card-body px-4 d-flex flex-column flex-fill">
                       
                       <div class="list-group list-group-flush my-n3 flex-fill">
                         <?php 
-                          $cust_query = mysqli_query($dbc, "SELECT * FROM customers WHERE customer_type = 'customer' AND customer_status = 1 ORDER BY customer_name ASC");
-                          $pending_customers = [];
-                          $total_pending_dues_card = 0;
-                          while ($cust = mysqli_fetch_assoc($cust_query)) {
-                            $bal = getcustomerBlance($dbc, $cust['customer_id']);
-                            if ($bal >= 1.0) {
-                              $cust['balance'] = $bal;
-                              $pending_customers[] = $cust;
-                              $total_pending_dues_card += $bal;
-                            }
-                          }
-                          // Sort by balance DESC (highest due first)
-                          usort($pending_customers, function($a, $b) {
-                            return $b['balance'] <=> $a['balance'];
-                          });
+                          $total_pending_dues_card = $pending_dues_sum;
 
                           if (empty($pending_customers)) {
                         ?>
@@ -504,7 +502,7 @@ $end_of_month= date('Y-m-t', strtotime($current_date));
                               <span class="badge badge-light font-weight-bold" style="font-size: 13px;"><?=$c?></span>
                             </div>
                             <div class="col">
-                              <a href="reports.php?type=customer&customer_id=<?=$customer['customer_id']?>" class="text-dark font-weight-bold" title="View Customer Ledger">
+                              <a href="commercial_invoice_ledger.php?customer_id=<?=$customer['customer_id']?>" class="text-dark font-weight-bold" title="View Customer Commercial DC Ledger">
                                 <?=htmlspecialchars(ucwords($customer['customer_name']))?>
                               </a>
                               <div class="my-0 text-muted small">

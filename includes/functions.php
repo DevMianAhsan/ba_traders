@@ -2265,6 +2265,82 @@ function getcustomerBlance($dbc,$id){
   $net = $raw_bal - $total_wht;
   return (abs($net) <= 50) ? 0 : $net;
 }
+/**
+ * Calculate a customer's net credit sale due (Delivery Challans - Vouchers - WHT),
+ * matching credit_dues_report.php?credit_type=30days.
+ */
+function getCustomerCreditSaleBalance($dbc, $customer_id, $credit_type = '30days') {
+  $cid = mysqli_real_escape_string($dbc, $customer_id);
+  if ($credit_type != 'all') {
+    $credit_type_esc = mysqli_real_escape_string($dbc, $credit_type);
+    $order_credit_type_sql = " AND (credit_sale_type = '$credit_type_esc' OR (payment_type = 'credit_sale' AND (credit_sale_type = '' OR credit_sale_type IS NULL OR credit_sale_type = '$credit_type_esc')))";
+  } else {
+    $order_credit_type_sql = " AND (payment_type = 'credit_sale' OR credit_sale_type != '')";
+  }
+
+  $q_all_ord = mysqli_query($dbc, "
+    SELECT SUM(CAST(grand_total AS DECIMAL(15,2))) AS tot_dc,
+           SUM(CAST(paid AS DECIMAL(15,2))) AS tot_direct_paid
+    FROM orders
+    WHERE customer_account = '$cid'
+      $order_credit_type_sql
+  ");
+  $r_all_ord = $q_all_ord ? mysqli_fetch_assoc($q_all_ord) : [];
+  $invoiced = floatval($r_all_ord['tot_dc'] ?? 0);
+  $received = floatval($r_all_ord['tot_direct_paid'] ?? 0);
+  $wht = 0;
+
+  $q_all_v = mysqli_query($dbc, "SELECT DISTINCT v.* FROM vouchers v WHERE v.customer_id1 = '$cid'");
+  if ($q_all_v) {
+    while ($pv = mysqli_fetch_assoc($q_all_v)) {
+      $pv_id = mysqli_real_escape_string($dbc, $pv['voucher_id']);
+      $q_pvi = mysqli_query($dbc, "SELECT * FROM voucher_invoices WHERE voucher_id = '$pv_id'");
+      $sum_vi_amt = 0;
+      $sum_vi_wht = 0;
+      if ($q_pvi && mysqli_num_rows($q_pvi) > 0) {
+        while ($pvi_row = mysqli_fetch_assoc($q_pvi)) {
+          $sum_vi_amt += floatval(str_replace(',', '', $pvi_row['invoice_amount'] ?? 0));
+          $sum_vi_wht += floatval(str_replace(',', '', $pvi_row['tax_amount'] ?? 0));
+        }
+      }
+      $v_raw = floatval(str_replace(',', '', $pv['voucher_amount'] ?? 0));
+      $received += ($sum_vi_amt > 0) ? max($v_raw, $sum_vi_amt) : $v_raw;
+      $wht += $sum_vi_wht;
+    }
+  }
+
+  $net_due = $invoiced - ($received + $wht);
+  if (abs($net_due) <= 50) {
+    $net_due = 0.0;
+  }
+  return $net_due;
+}
+
+/**
+ * Fetch all active customers with pending credit sale dues (>= 1 Rs), sorted highest due first.
+ */
+function getPendingCustomerCreditDues($dbc, $credit_type = '30days') {
+  $cust_query = mysqli_query($dbc, "SELECT * FROM customers WHERE customer_type = 'customer' AND customer_status = 1 ORDER BY customer_name ASC");
+  $pending_customers = [];
+  $total_pending_dues = 0;
+  if ($cust_query) {
+    while ($cust = mysqli_fetch_assoc($cust_query)) {
+      $bal = getCustomerCreditSaleBalance($dbc, $cust['customer_id'], $credit_type);
+      if ($bal >= 1.0) {
+        $cust['balance'] = $bal;
+        $pending_customers[] = $cust;
+        $total_pending_dues += $bal;
+      }
+    }
+  }
+  usort($pending_customers, function($a, $b) {
+    return $b['balance'] <=> $a['balance'];
+  });
+  return [
+    'customers' => $pending_customers,
+    'total' => $total_pending_dues,
+  ];
+}
 function getIncome($dbc,$value=''){
    $salesGet = mysqli_query($dbc,"SELECT * FROM orders ".$value." ");
     $net_profit=0;

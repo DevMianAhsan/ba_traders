@@ -2,8 +2,17 @@
 <html lang="en">
 <?php 
 include_once 'includes/head.php'; 
+$selected_customer_id = trim($_REQUEST['customer_id'] ?? '');
 $report_type = strtolower(trim($_REQUEST['type'] ?? ''));
-$ledger_heading = $report_type === 'customer' ? 'Tax Invoice Ledger' : ucfirst($_REQUEST['type'] ?? '') . ' Ledger';
+if (empty($report_type) && !empty($selected_customer_id)) {
+    $safe_cid_pre = mysqli_real_escape_string($dbc, $selected_customer_id);
+    $pre_cust = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT customer_type FROM customers WHERE customer_id = '$safe_cid_pre' LIMIT 1"));
+    if (!empty($pre_cust['customer_type'])) {
+        $report_type = strtolower(trim($pre_cust['customer_type']));
+    }
+}
+$ledger_heading = $report_type === 'customer' ? 'Tax Invoice Ledger' : ucfirst($report_type) . ' Ledger';
+$show_ledger = (isset($_REQUEST['genealledger']) || isset($_REQUEST['fullledger']) || !empty($selected_customer_id));
 ?>
 <style type="text/css">
   .ledger-table thead th {
@@ -150,7 +159,7 @@ $ledger_heading = $report_type === 'customer' ? 'Tax Invoice Ledger' : ucfirst($
 
 
 
-        <label for=""><?=ucfirst($_REQUEST['type'] ?? '')?> Account</label>
+        <label for=""><?=ucfirst($report_type ?: 'Account')?> Account</label>
 
 
 
@@ -158,9 +167,10 @@ $ledger_heading = $report_type === 'customer' ? 'Tax Invoice Ledger' : ucfirst($
             <option value="">Select Account</option>
             <?php
 
-            $sql = get($dbc,"customers WHERE customer_status = 1 AND customer_type='".($_REQUEST['type'] ?? '')."' ORDER BY customer_name ASC");
+            $safe_type_filter = mysqli_real_escape_string($dbc, $report_type);
+            $sql = get($dbc,"customers WHERE customer_status = 1 AND customer_type='".$safe_type_filter."' ORDER BY customer_name ASC");
             while($row = $sql->fetch_array()) {
-              $selected = (isset($_REQUEST['customer_id']) && $_REQUEST['customer_id'] == $row['customer_id']) ? 'selected' : '';
+              $selected = ($selected_customer_id !== '' && $selected_customer_id == $row['customer_id']) ? 'selected' : '';
               echo "<option value='".$row['customer_id']."' $selected>".htmlspecialchars(getCustomerDisplayName($row['customer_name'], $row['customer_phone']))."</option>";
             } // while
             ?>
@@ -191,7 +201,7 @@ $ledger_heading = $report_type === 'customer' ? 'Tax Invoice Ledger' : ucfirst($
 
         <!-- <button class="mt-2  btn btn-admin2 float-right" name="fullledger" type="submit">Full Details</button> -->
         <?php 
-    if (isset($_POST['genealledger']) OR isset($_POST['fullledger'])):  ?>
+    if ($show_ledger && !empty($selected_customer_id)):  ?>
         <button class="mt-2 btn btn-primary float-right" onclick="window.print();" style="margin-right: 15px;">Print Report</button>
 <?php endif ?> 
 
@@ -215,11 +225,11 @@ $ledger_heading = $report_type === 'customer' ? 'Tax Invoice Ledger' : ucfirst($
 
 
 
-    if (isset($_POST['genealledger']) OR isset($_POST['fullledger'])) :
+    if ($show_ledger && !empty($selected_customer_id)) :
 
 
 
-      $customer = $_POST['customer_id'];
+      $customer = mysqli_real_escape_string($dbc, $selected_customer_id);
 
       
 
@@ -238,7 +248,7 @@ if (!empty($_REQUEST['from_date']) && !empty($_REQUEST['to_date'])) {
     $duration_text = "Up to: " . date('d-M-Y', strtotime($_REQUEST['to_date']));
 }
 
-$report_title = strtoupper($report_type === 'customer' ? 'Tax Invoice Ledger Statement' : (($_REQUEST['type'] ?? 'Account') . " LEDGER STATEMENT"));
+$report_title = strtoupper($report_type === 'customer' ? 'Tax Invoice Ledger Statement' : (($report_type ?: 'Account') . " LEDGER STATEMENT"));
 $report_customer = $fetchCustomer;
 $report_duration = $duration_text;
 include 'includes/report_header.php';
@@ -247,7 +257,195 @@ include 'includes/report_header.php';
 
        <?php 
         if(!empty($customer)){
-          $report_type = strtolower(trim($_REQUEST['type'] ?? ''));
+          if (empty($report_type) && !empty($fetchCustomer['customer_type'])) {
+              $report_type = strtolower(trim($fetchCustomer['customer_type']));
+          }
+
+          if (!function_exists('ledgerBuildQueryAndOpening')) {
+              /**
+               * Build filtered transaction query, date label, and opening balance (SUM(credit - debit) before from_date).
+               */
+              function ledgerBuildQueryAndOpening($dbc, $customer, $from_raw, $to_raw, $order_clause) {
+                  $from_date = trim((string)$from_raw);
+                  $to_date = trim((string)$to_raw);
+                  $safe_from = mysqli_real_escape_string($dbc, $from_date);
+                  $safe_to = mysqli_real_escape_string($dbc, $to_date);
+
+                  if ($from_date !== '' && $to_date !== '') {
+                      $sql = "SELECT * FROM transactions WHERE customer_id='$customer' AND transaction_date BETWEEN '$safe_from' AND '$safe_to' $order_clause";
+                      $date_comment = "<h6>FROM : " . date('d-M-Y', strtotime($from_date)) . " TO : " . date('d-M-Y', strtotime($to_date)) . "</h6>";
+                  } elseif ($from_date !== '') {
+                      $sql = "SELECT * FROM transactions WHERE customer_id='$customer' AND transaction_date >= '$safe_from' $order_clause";
+                      $date_comment = "<h6>FROM : " . date('d-M-Y', strtotime($from_date)) . " ONWARDS</h6>";
+                  } elseif ($to_date !== '') {
+                      $sql = "SELECT * FROM transactions WHERE customer_id='$customer' AND transaction_date <= '$safe_to' $order_clause";
+                      $date_comment = "<h6>UP TO : " . date('d-M-Y', strtotime($to_date)) . "</h6>";
+                  } else {
+                      $sql = "SELECT * FROM transactions WHERE customer_id='$customer' $order_clause";
+                      $date_comment = "<h6>Overall</h6>";
+                  }
+
+                  $opening_balance = 0.0;
+                  if ($from_date !== '') {
+                      $pre_res = mysqli_query($dbc, "SELECT SUM(CAST(credit AS DECIMAL(15,2)) - CAST(debit AS DECIMAL(15,2))) AS pre_net FROM transactions WHERE customer_id = '$customer' AND transaction_date < '$safe_from'");
+                      if ($pre_res && ($pre_row = mysqli_fetch_assoc($pre_res))) {
+                          $opening_balance = floatval($pre_row['pre_net'] ?? 0);
+                      }
+                  }
+
+                  return [
+                      'sql' => $sql,
+                      'date_comment' => $date_comment,
+                      'from_date' => $from_date,
+                      'to_date' => $to_date,
+                      'opening_balance' => $opening_balance,
+                  ];
+              }
+
+              /**
+               * Load all customers/banks/suppliers into an associative map keyed by customer_id.
+               */
+              function ledgerLoadCustomersMap($dbc) {
+                  $map = [];
+                  $q = mysqli_query($dbc, "SELECT customer_id, customer_name, customer_type, customer_phone FROM customers");
+                  if ($q) {
+                      while ($r = mysqli_fetch_assoc($q)) {
+                          $map[(int)$r['customer_id']] = $r;
+                      }
+                  }
+                  return $map;
+              }
+
+              /**
+               * Resolve voucher, counterparty, cheque, and attached invoice metadata for a transaction.
+               */
+              function ledgerGetVoucherMeta($dbc, $transaction_id, $account_id, $customers_map) {
+                  $tid = intval($transaction_id);
+                  $acc_id = intval($account_id);
+                  $v = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT * FROM vouchers WHERE transaction_id1 = '$tid' OR transaction_id2 = '$tid' LIMIT 1"));
+                  if (empty($v)) {
+                      return null;
+                  }
+
+                  $cid1 = intval($v['customer_id1'] ?? 0);
+                  $cid2 = intval($v['customer_id2'] ?? 0);
+                  $is_receiver = (intval($v['transaction_id2'] ?? 0) === $tid) || ($cid2 === $acc_id && $cid1 !== $acc_id);
+
+                  $direction = 'self';
+                  $party_id = 0;
+                  if ($is_receiver) {
+                      $direction = 'in';
+                      $party_id = $cid1;
+                  } elseif ($cid2 > 0) {
+                      $direction = 'out';
+                      $party_id = $cid2;
+                  }
+
+                  $party = ($party_id > 0 && isset($customers_map[$party_id])) ? $customers_map[$party_id] : null;
+                  $party_name = $party ? trim($party['customer_name']) : '';
+                  $party_type = $party ? strtolower(trim($party['customer_type'] ?? '')) : '';
+
+                  $expense_name = '';
+                  if (($v['voucher_group'] ?? '') === 'expense_voucher' && !empty($v['voucher_type']) && is_numeric($v['voucher_type'])) {
+                      $exp_id = intval($v['voucher_type']);
+                      $exp_row = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT expense_name FROM expenses WHERE expense_id = '$exp_id' LIMIT 1"));
+                      if (!empty($exp_row['expense_name'])) {
+                          $expense_name = trim($exp_row['expense_name']);
+                      }
+                  }
+
+                  $check_no = trim((string)($v['td_check_no'] ?? ''));
+                  $check_bank = trim((string)($v['voucher_bank_name'] ?? ''));
+                  $check_date = trim((string)($v['td_check_date'] ?? ''));
+                  $check_type = trim((string)($v['check_type'] ?? ''));
+
+                  if ($check_no === '') {
+                      $chk_row = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT check_no, check_bank_name, check_expiry_date, check_type FROM checks WHERE voucher_id = '" . intval($v['voucher_id']) . "' LIMIT 1"));
+                      if (!empty($chk_row)) {
+                          $check_no = trim((string)($chk_row['check_no'] ?? ''));
+                          if ($check_bank === '') $check_bank = trim((string)($chk_row['check_bank_name'] ?? ''));
+                          if ($check_date === '') $check_date = trim((string)($chk_row['check_expiry_date'] ?? ''));
+                          if ($check_type === '') $check_type = trim((string)($chk_row['check_type'] ?? ''));
+                      }
+                  }
+
+                  $invoices = [];
+                  $fbr_list = [];
+                  $po_list = [];
+                  $sum_inv_amt = 0.0;
+                  $sum_wht_amt = 0.0;
+
+                  $cust_cond = $cid1 > 0 ? " AND ts.customer_id = '$cid1'" : "";
+                  $q_vi = mysqli_query($dbc, "SELECT vi.invoice_id, vi.voucher_id, vi.invoice_amount, vi.party_po, vi.tax_percent, vi.tax_amount, MAX(ts.fbr_invoice_no) AS fbr_invoice_no, MAX(ts.invoice_no) AS ts_invoice_no FROM voucher_invoices vi LEFT JOIN tax_sales ts ON (vi.invoice_id = ts.invoice_no OR vi.invoice_id = ts.tax_sale_id OR vi.invoice_id = ts.fbr_invoice_no)$cust_cond WHERE vi.voucher_id = '" . intval($v['voucher_id']) . "' GROUP BY vi.invoice_id, vi.voucher_id, vi.invoice_amount, vi.party_po, vi.tax_percent, vi.tax_amount ORDER BY vi.invoice_id ASC");
+                  if ($q_vi && mysqli_num_rows($q_vi) > 0) {
+                      while ($vi = mysqli_fetch_assoc($q_vi)) {
+                          $amt = floatval(str_replace(',', '', $vi['invoice_amount'] ?? 0));
+                          $wht = floatval(str_replace(',', '', $vi['tax_amount'] ?? 0));
+                          $sum_inv_amt += $amt;
+                          $sum_wht_amt += $wht;
+                          $inv_label = !empty($vi['fbr_invoice_no']) ? trim($vi['fbr_invoice_no']) : trim((string)($vi['invoice_id'] ?? ''));
+                          $po_val = trim((string)($vi['party_po'] ?? ''));
+                          if ($inv_label !== '' && !in_array($inv_label, $fbr_list)) {
+                              $fbr_list[] = $inv_label;
+                          }
+                          if ($po_val !== '' && !in_array($po_val, $po_list)) {
+                              $po_list[] = $po_val;
+                          }
+                          $invoices[] = [
+                              'inv_label' => $inv_label,
+                              'party_po' => $po_val,
+                              'amount' => $amt,
+                              'wht' => $wht,
+                          ];
+                      }
+                  } elseif (!empty($v['voucher_details'])) {
+                      $vd = json_decode($v['voucher_details'], true);
+                      if (is_array($vd)) {
+                          foreach ($vd as $vi) {
+                              $inv_label = trim((string)($vi['invoice_id'] ?? ''));
+                              $po_val = trim((string)($vi['party_po'] ?? ''));
+                              $amt = floatval(str_replace(',', '', $vi['invoice_amount'] ?? 0));
+                              $wht = floatval(str_replace(',', '', $vi['tax_amount'] ?? 0));
+                              $sum_inv_amt += $amt;
+                              $sum_wht_amt += $wht;
+                              if ($inv_label !== '' && !in_array($inv_label, $fbr_list)) $fbr_list[] = $inv_label;
+                              if ($po_val !== '' && !in_array($po_val, $po_list)) $po_list[] = $po_val;
+                              $invoices[] = [
+                                  'inv_label' => $inv_label,
+                                  'party_po' => $po_val,
+                                  'amount' => $amt,
+                                  'wht' => $wht,
+                              ];
+                          }
+                      }
+                  }
+
+                  return [
+                      'voucher' => $v,
+                      'voucher_id' => intval($v['voucher_id']),
+                      'direction' => $direction,
+                      'party_id' => $party_id,
+                      'party_name' => $party_name,
+                      'party_type' => $party_type,
+                      'expense_name' => $expense_name,
+                      'check_no' => $check_no,
+                      'check_bank' => $check_bank,
+                      'check_date' => $check_date,
+                      'check_type' => $check_type,
+                      'invoices' => $invoices,
+                      'fbr_display' => implode(', ', $fbr_list),
+                      'po_display' => implode(', ', $po_list),
+                      'sum_inv_amt' => $sum_inv_amt,
+                      'sum_wht_amt' => $sum_wht_amt,
+                  ];
+              }
+
+              function ledgerBalanceSuffix($bal) {
+                  if ($bal < 0) return ' CR';
+                  if ($bal > 0) return ' DR';
+                  return '';
+              }
+          }
 
           if ($report_type === 'customer'):
             // ==========================================
@@ -779,9 +977,618 @@ include 'includes/report_header.php';
     </div>
   </div>
 <?php 
+          elseif ($report_type === 'bank'):
+            // ==========================================
+            // BANK LEDGER: NEW DESIGN & LOGIC
+            // ==========================================
+            $order_clause = "ORDER BY transaction_date ASC, (CASE WHEN CAST(credit AS DECIMAL(15,2)) > 0 THEN 1 ELSE 2 END) ASC, transaction_id ASC";
+            $q_info = ledgerBuildQueryAndOpening($dbc, $customer, $_REQUEST['from_date'] ?? '', $_REQUEST['to_date'] ?? '', $order_clause);
+            $sql = $q_info['sql'];
+            $date_comment = $q_info['date_comment'];
+            $from_date = $q_info['from_date'];
+            $opening_balance = $q_info['opening_balance'];
+            $customers_map = ledgerLoadCustomersMap($dbc);
+            $result = mysqli_query($dbc, $sql);
+?>
+  <center style="width: 100%;margin-top: -5px;"><?=$date_comment?></center>
+  <div class="row">
+    <div class="col-12">
+      <div class="table-responsive">
+        <table class="table table-bordered ledger-table mb-2" style="width: 100%;">
+          <thead>
+            <tr>
+              <th style="width: 3%;">#</th>
+              <th style="width: 8%;">Date</th>
+              <th style="width: 7%;">Ref #</th>
+              <th style="width: 10%;">Cheque #</th>
+              <th style="width: 9%;">Inv / FBR #</th>
+              <th style="width: 7%;">PO #</th>
+              <th style="width: 14%; text-align: left;">Party / Account</th>
+              <th style="width: 18%; text-align: left;">Remarks / Particulars</th>
+              <th style="width: 8%; text-align: right;">Credit (Rs)</th>
+              <th style="width: 8%; text-align: right;">Debit (Rs)</th>
+              <th style="width: 8%; text-align: right;">Balance (Rs)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <?php
+            $running_bal = $opening_balance;
+            $total_credit = 0.0;
+            $total_debit = 0.0;
+            $sr = 0;
+
+            if (!empty($from_date) && $opening_balance != 0):
+              $op_suffix = ledgerBalanceSuffix($opening_balance);
+            ?>
+              <tr style="background: #fff3cd; font-weight: 700;">
+                <td class="text-center">-</td>
+                <td class="text-center"><?=date('d-M-Y', strtotime($from_date))?></td>
+                <td class="text-center"><strong>OPENING</strong></td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td><strong>Opening Balance</strong></td>
+                <td><strong>Opening Balance (Brought Forward)</strong></td>
+                <td class="text-right text-primary font-weight-bold"><?=$opening_balance < 0 ? number_format(abs($opening_balance)) : '-'?></td>
+                <td class="text-right text-success font-weight-bold"><?=$opening_balance > 0 ? number_format($opening_balance) : '-'?></td>
+                <td class="text-right font-weight-bold <?=$opening_balance < 0 ? 'text-danger' : 'text-success'?>">
+                  <?=number_format(abs($opening_balance)) . $op_suffix?>
+                </td>
+              </tr>
+            <?php
+            endif;
+
+            if ($result && mysqli_num_rows($result) > 0):
+              while ($row = mysqli_fetch_assoc($result)):
+                $row_debit = floatval($row['debit'] ?? 0);
+                $row_credit = floatval($row['credit'] ?? 0);
+                if ($row_debit == 0 && $row_credit == 0) continue;
+
+                $sr++;
+                $total_debit += $row_debit;
+                $total_credit += $row_credit;
+                $running_bal += ($row_credit - $row_debit);
+                $bal_suffix = ledgerBalanceSuffix($running_bal);
+
+                $ref_label = '#' . $row['transaction_id'];
+                $ref_class = 'text-dark';
+                $cheque_html = '<span class="text-muted">-</span>';
+                $inv_display = '-';
+                $po_display = '-';
+                $party_html = '<span class="text-muted">-</span>';
+                $remarks_parts = [];
+
+                if (($row['transaction_from'] ?? '') === 'voucher') {
+                    $vmeta = ledgerGetVoucherMeta($dbc, $row['transaction_id'], $customer, $customers_map);
+                    if ($vmeta) {
+                        $v = $vmeta['voucher'];
+                        $ref_label = 'VOU #' . $vmeta['voucher_id'];
+                        $ref_class = ($vmeta['direction'] === 'in') ? 'text-success' : 'text-primary';
+
+                        if ($vmeta['check_no'] !== '') {
+                            $cheque_html = '<div class="font-weight-bold text-dark">' . htmlspecialchars($vmeta['check_no']) . '</div>';
+                            $chk_sub = [];
+                            if ($vmeta['check_date'] !== '') $chk_sub[] = date('d-M-Y', strtotime($vmeta['check_date']));
+                            if ($vmeta['check_type'] !== '') $chk_sub[] = htmlspecialchars($vmeta['check_type']);
+                            if (!empty($chk_sub)) {
+                                $cheque_html .= '<div class="item-meta">' . implode(' &bull; ', $chk_sub) . '</div>';
+                            }
+                        }
+
+                        if ($vmeta['fbr_display'] !== '') {
+                            $inv_display = $vmeta['fbr_display'];
+                        }
+                        if ($vmeta['po_display'] !== '') {
+                            $po_display = $vmeta['po_display'];
+                        }
+
+                        if ($vmeta['party_name'] !== '') {
+                            $dir_badge = ($vmeta['direction'] === 'in')
+                                ? '<span class="badge badge-success mr-1">From</span>'
+                                : '<span class="badge badge-primary mr-1">To</span>';
+                            $type_label = $vmeta['party_type'] !== '' ? ucfirst($vmeta['party_type']) : '';
+                            if ($vmeta['expense_name'] !== '') {
+                                $type_label = 'Expense: ' . $vmeta['expense_name'];
+                            }
+                            $party_html = '<div class="item-title">' . $dir_badge . htmlspecialchars($vmeta['party_name']) . '</div>';
+                            if ($type_label !== '') {
+                                $party_html .= '<div class="item-meta">' . htmlspecialchars($type_label) . '</div>';
+                            }
+
+                            if ($vmeta['direction'] === 'in') {
+                                $remarks_parts[] = '<div class="item-title text-success">Payment Received from ' . htmlspecialchars($vmeta['party_name']) . '</div>';
+                            } else {
+                                $remarks_parts[] = '<div class="item-title text-primary">Payment Paid to ' . htmlspecialchars($vmeta['party_name']) . '</div>';
+                            }
+                        } else {
+                            $remarks_parts[] = '<div class="item-title">' . ($row_credit > 0 ? 'Bank Deposit / Voucher Entry' : 'Bank Withdrawal / Voucher Entry') . '</div>';
+                        }
+
+                        if (!empty($vmeta['invoices'])) {
+                            $inv_lines = [];
+                            foreach ($vmeta['invoices'] as $vi_item) {
+                                $line = 'Inv #' . htmlspecialchars($vi_item['inv_label']);
+                                if ($vi_item['party_po'] !== '') {
+                                    $line .= ' (PO: ' . htmlspecialchars($vi_item['party_po']) . ')';
+                                }
+                                if ($vi_item['amount'] > 0) {
+                                    $line .= ' &mdash; Rs ' . number_format($vi_item['amount']);
+                                }
+                                if ($vi_item['wht'] > 0) {
+                                    $line .= ' <span class="text-danger">(WHT: ' . number_format($vi_item['wht']) . ')</span>';
+                                }
+                                $inv_lines[] = $line;
+                            }
+                            $remarks_parts[] = '<div class="item-meta text-dark">' . implode('<br/>', $inv_lines) . '</div>';
+                        }
+
+                        if ($vmeta['check_bank'] !== '') {
+                            $remarks_parts[] = '<div class="item-meta">Bank: ' . htmlspecialchars($vmeta['check_bank']) . '</div>';
+                        }
+                        if (!empty($v['voucher_hint'])) {
+                            $remarks_parts[] = '<div class="item-meta"><em>' . htmlspecialchars($v['voucher_hint']) . '</em></div>';
+                        } elseif (!empty($row['transaction_remarks'])) {
+                            $remarks_parts[] = '<div class="item-meta">' . str_replace('=', '<br/>', htmlspecialchars($row['transaction_remarks'])) . '</div>';
+                        }
+                    } else {
+                        $remarks_parts[] = '<div class="item-title">' . (!empty($row['transaction_remarks']) ? str_replace('=', '<br/>', htmlspecialchars($row['transaction_remarks'])) : 'Voucher Entry') . '</div>';
+                    }
+                } elseif (($row['transaction_from'] ?? '') === 'purchase') {
+                    $p_row = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT p.purchase_id, p.customer_account FROM purchase p WHERE p.transaction_paid_id = '" . intval($row['transaction_id']) . "' LIMIT 1"));
+                    if (!empty($p_row)) {
+                        $ref_label = 'PUR #' . $p_row['purchase_id'];
+                        $ref_class = 'text-primary';
+                        $sup_id = intval($p_row['customer_account'] ?? 0);
+                        if ($sup_id > 0 && isset($customers_map[$sup_id])) {
+                            $party_html = '<div class="item-title"><span class="badge badge-primary mr-1">To</span>' . htmlspecialchars($customers_map[$sup_id]['customer_name']) . '</div><div class="item-meta">Supplier</div>';
+                            $remarks_parts[] = '<div class="item-title text-primary">Purchase Payment to ' . htmlspecialchars($customers_map[$sup_id]['customer_name']) . '</div>';
+                        }
+                    }
+                    if (!empty($row['transaction_remarks'])) {
+                        $remarks_parts[] = '<div class="item-meta">' . str_replace('=', '<br/>', htmlspecialchars($row['transaction_remarks'])) . '</div>';
+                    }
+                } else {
+                    if (!empty($row['transaction_remarks'])) {
+                        $remarks_parts[] = '<div class="item-title">' . str_replace('=', '<br/>', htmlspecialchars($row['transaction_remarks'])) . '</div>';
+                    } else {
+                        $remarks_parts[] = '<div class="item-title">' . htmlspecialchars(ucfirst($row['transaction_type'] ?: 'Account Entry')) . '</div>';
+                    }
+                }
+                ?>
+                <tr>
+                  <td class="text-center font-weight-bold"><?=$sr?></td>
+                  <td class="text-center font-weight-bold"><?=date('d-M-Y', strtotime($row['transaction_date']))?></td>
+                  <td class="text-center"><strong class="<?=$ref_class?> font-weight-bold"><?=$ref_label?></strong></td>
+                  <td class="text-center"><?=$cheque_html?></td>
+                  <td class="text-center font-weight-bold"><?=htmlspecialchars($inv_display)?></td>
+                  <td class="text-center font-weight-bold"><?=htmlspecialchars($po_display)?></td>
+                  <td><?=$party_html?></td>
+                  <td><?=implode('', $remarks_parts)?></td>
+                  <td class="text-right">
+                    <?php if ($row_debit > 0): ?>
+                      <span class="text-primary font-weight-bold" style="font-size: 14px;"><?=number_format($row_debit)?></span>
+                    <?php else: ?>
+                      <span class="text-muted">-</span>
+                    <?php endif; ?>
+                  </td>
+                  <td class="text-right">
+                    <?php if ($row_credit > 0): ?>
+                      <span class="text-success font-weight-bold" style="font-size: 14px;"><?=number_format($row_credit)?></span>
+                    <?php else: ?>
+                      <span class="text-muted">-</span>
+                    <?php endif; ?>
+                  </td>
+                  <td class="text-right font-weight-bold" style="font-size: 14px; color: <?=$running_bal < 0 ? '#dc3545' : '#28a745'?>;">
+                    <?=number_format(abs($running_bal)) . $bal_suffix?>
+                  </td>
+                </tr>
+                <?php
+              endwhile;
+            else:
+            ?>
+              <tr>
+                <td colspan="11" class="text-center py-4 text-muted">No Transaction Found</td>
+              </tr>
+            <?php endif; ?>
+          </tbody>
+          <tfoot>
+            <tr>
+              <td colspan="7"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Opening Balance</td>
+              <td colspan="2" class="h4 font-weight-bold mb-0 <?=$opening_balance < 0 ? 'text-danger' : 'text-success'?>" style="vertical-align: middle;"><?=number_format(abs($opening_balance)) . ledgerBalanceSuffix($opening_balance)?></td>
+            </tr>
+            <tr>
+              <td colspan="7"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Total Credits</td>
+              <td colspan="2" class="h4 text-info font-weight-bold mb-0" style="vertical-align: middle;"><?=number_format($total_debit)?></td>
+            </tr>
+            <tr>
+              <td colspan="7"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Total Debits</td>
+              <td colspan="2" class="h4 text-warning font-weight-bold mb-0" style="vertical-align: middle;"><?=number_format($total_credit)?></td>
+            </tr>
+            <tr>
+              <td colspan="7"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Closing Balance</td>
+              <td colspan="2" class="h4 font-weight-bold mb-0 <?=$running_bal < 0 ? 'text-danger' : 'text-success'?>" style="vertical-align: middle;"><?=number_format(abs($running_bal)) . ledgerBalanceSuffix($running_bal)?></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>
+  </div>
+<?php 
+          elseif ($report_type === 'supplier'):
+            // ==========================================
+            // SUPPLIER LEDGER: NEW DESIGN & LOGIC
+            // ==========================================
+            $order_clause = "ORDER BY transaction_date ASC, (CASE WHEN transaction_type = 'credit_purchase' OR transaction_from = 'purchase' THEN 1 ELSE 2 END) ASC, transaction_id ASC";
+            $q_info = ledgerBuildQueryAndOpening($dbc, $customer, $_REQUEST['from_date'] ?? '', $_REQUEST['to_date'] ?? '', $order_clause);
+            $sql = $q_info['sql'];
+            $date_comment = $q_info['date_comment'];
+            $from_date = $q_info['from_date'];
+            $opening_balance = $q_info['opening_balance'];
+            $customers_map = ledgerLoadCustomersMap($dbc);
+            $result = mysqli_query($dbc, $sql);
+?>
+  <center style="width: 100%;margin-top: -5px;"><?=$date_comment?></center>
+  <div class="row">
+    <div class="col-12">
+      <div class="table-responsive">
+        <table class="table table-bordered ledger-table mb-2" style="width: 100%;">
+          <thead>
+            <tr>
+              <th style="width: 3%;">#</th>
+              <th style="width: 7%;">Date</th>
+              <th style="width: 6%;">Ref #</th>
+              <th style="width: 6%;">FBR Inv #</th>
+              <th style="width: 6%;">GD #</th>
+              <th style="width: 7%;">Cheque #</th>
+              <th style="width: 15%; text-align: left;">Description</th>
+              <th style="width: 6%; text-align: center;">QTY<br/>(WT)</th>
+              <th style="width: 6%; text-align: right;">Rate</th>
+              <th style="width: 7%; text-align: right;">Amount (Rs)</th>
+              <th style="width: 5%; text-align: center;">Tax %</th>
+              <th style="width: 6%; text-align: right;">Tax Amount (Rs)</th>
+              <th style="width: 6%; text-align: right;">Credit (Rs)</th>
+              <th style="width: 6%; text-align: right;">Debit (Rs)</th>
+              <th style="width: 8%; text-align: right;">Balance (Rs)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <?php
+            $running_bal = $opening_balance;
+            $total_credit = 0.0;
+            $total_debit = 0.0;
+            $sr = 0;
+
+            if (!empty($from_date) && $opening_balance != 0):
+              $op_suffix = ledgerBalanceSuffix($opening_balance);
+            ?>
+              <tr style="background: #fff3cd; font-weight: 700;">
+                <td class="text-center">-</td>
+                <td class="text-center"><?=date('d-M-Y', strtotime($from_date))?></td>
+                <td class="text-center"><strong>OPENING</strong></td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td><strong>Opening Balance (Brought Forward)</strong></td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td class="text-center">-</td>
+                <td class="text-right text-primary font-weight-bold"><?=$opening_balance < 0 ? number_format(abs($opening_balance)) : '-'?></td>
+                <td class="text-right text-success font-weight-bold"><?=$opening_balance > 0 ? number_format($opening_balance) : '-'?></td>
+                <td class="text-right font-weight-bold <?=$opening_balance < 0 ? 'text-danger' : 'text-success'?>">
+                  <?=number_format(abs($opening_balance)) . $op_suffix?>
+                </td>
+              </tr>
+            <?php
+            endif;
+
+            if ($result && mysqli_num_rows($result) > 0):
+              while ($row = mysqli_fetch_assoc($result)):
+                $row_debit = floatval($row['debit'] ?? 0);
+                $row_credit = floatval($row['credit'] ?? 0);
+                if ($row_debit == 0 && $row_credit == 0) continue;
+
+                $sr++;
+                $total_debit += $row_debit;
+                $total_credit += $row_credit;
+                $running_bal += ($row_credit - $row_debit);
+                $bal_suffix = ledgerBalanceSuffix($running_bal);
+
+                if (($row['transaction_type'] ?? '') === 'credit_purchase' || strtolower((string)($row['transaction_from'] ?? '')) === 'purchase'):
+                    $pur_id_num = filter_var($row['transaction_remarks'], FILTER_SANITIZE_NUMBER_INT);
+                    $fetchTP = null;
+                    if (!empty($row['transaction_id'])) {
+                        $fetchTP = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT * FROM tax_purchases WHERE transaction_id = '" . intval($row['transaction_id']) . "' LIMIT 1"));
+                    }
+                    if (empty($fetchTP) && !empty($pur_id_num)) {
+                        $safe_pur_num = mysqli_real_escape_string($dbc, $pur_id_num);
+                        $fetchTP = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT * FROM tax_purchases WHERE supplier_id = '$customer' AND (invoice_no = '$safe_pur_num' OR tax_purchase_id = '$safe_pur_num') LIMIT 1"));
+                    }
+
+                    $fetchPur = null;
+                    if (empty($fetchTP) && !empty($row['transaction_id'])) {
+                        $fetchPur = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT * FROM purchase WHERE transaction_id = '" . intval($row['transaction_id']) . "' LIMIT 1"));
+                    }
+                    if (empty($fetchTP) && empty($fetchPur) && !empty($pur_id_num)) {
+                        $fetchPur = mysqli_fetch_assoc(mysqli_query($dbc, "SELECT * FROM purchase WHERE purchase_id = '" . intval($pur_id_num) . "' LIMIT 1"));
+                    }
+
+                    $ref_label = '#' . $row['transaction_id'];
+                    $fbr_inv_no = '';
+                    $gd_number = '';
+                    $pur_qty = 0.0;
+                    $pur_subtotal = 0.0;
+                    $pur_tax_rate = 0.0;
+                    $pur_tax_amt = 0.0;
+                    $prod_names = [];
+                    $pur_rates = [];
+
+                    if (!empty($fetchTP)) {
+                        $ref_label = 'PUR #' . (!empty($fetchTP['invoice_no']) ? $fetchTP['invoice_no'] : $fetchTP['tax_purchase_id']);
+                        $fbr_inv_no = trim((string)($fetchTP['fbr_invoice_no'] ?? ''));
+                        $gd_number = trim((string)($fetchTP['gd_number'] ?? ''));
+                        $pur_qty = floatval($fetchTP['total_qty'] ?? 0);
+                        $pur_subtotal = floatval($fetchTP['total_value_excl_tax'] ?? 0);
+                        $pur_tax_amt = floatval($fetchTP['total_sales_tax'] ?? 0);
+
+                        $tp_items_q = mysqli_query($dbc, "SELECT tpi.*, p.product_name FROM tax_purchase_items tpi LEFT JOIN product p ON tpi.product_id = p.product_id WHERE tpi.tax_purchase_id = '" . intval($fetchTP['tax_purchase_id']) . "'");
+                        $calc_qty = 0.0;
+                        $calc_sub = 0.0;
+                        $calc_tax = 0.0;
+                        while ($it = mysqli_fetch_assoc($tp_items_q)) {
+                            $calc_qty += floatval($it['quantity'] ?? 0);
+                            $calc_sub += floatval($it['value_excl_tax'] ?? 0);
+                            $calc_tax += floatval($it['tax_amount'] ?? 0);
+                            if ($pur_tax_rate <= 0 && floatval($it['tax_rate'] ?? 0) > 0) {
+                                $pur_tax_rate = floatval($it['tax_rate']);
+                            }
+                            $p_name = !empty($it['description_of_goods']) ? trim($it['description_of_goods']) : (!empty($it['product_name']) ? trim($it['product_name']) : '');
+                            if ($p_name !== '' && !in_array($p_name, $prod_names)) {
+                                $prod_names[] = $p_name;
+                            }
+                            $r_val = floatval($it['rate'] ?? 0);
+                            if ($r_val > 0) {
+                                $pur_rates[] = number_format($r_val, 2);
+                            }
+                        }
+                        if ($pur_qty <= 0) $pur_qty = $calc_qty;
+                        if ($pur_subtotal <= 0) $pur_subtotal = $calc_sub;
+                        if ($pur_tax_amt <= 0) $pur_tax_amt = $calc_tax;
+                        if ($pur_tax_rate <= 0 && $pur_subtotal > 0 && $pur_tax_amt > 0) {
+                            $pur_tax_rate = round(($pur_tax_amt / $pur_subtotal) * 100, 1);
+                        }
+                    } elseif (!empty($fetchPur)) {
+                        $ref_label = 'PUR #' . $fetchPur['purchase_id'];
+                        $pur_subtotal = floatval($fetchPur['total_amount'] ?? 0);
+                        $pur_tax_rate = floatval($fetchPur['discount'] ?? 0);
+                        $pur_tax_amt = ($pur_subtotal * ($pur_tax_rate / 100));
+
+                        $pi_q = mysqli_query($dbc, "SELECT pi.quantity, pi.rate, p.product_name FROM purchase_item pi LEFT JOIN product p ON pi.product_id = p.product_id WHERE pi.purchase_id = '" . intval($fetchPur['purchase_id']) . "'");
+                        if ($pi_q) {
+                            while ($pi = mysqli_fetch_assoc($pi_q)) {
+                                $pur_qty += floatval($pi['quantity'] ?? 0);
+                                $p_name = trim((string)($pi['product_name'] ?? ''));
+                                if ($p_name !== '' && !in_array($p_name, $prod_names)) {
+                                    $prod_names[] = $p_name;
+                                }
+                                $r_val = floatval($pi['rate'] ?? 0);
+                                if ($r_val > 0) {
+                                    $pur_rates[] = number_format($r_val, 2);
+                                }
+                            }
+                        }
+                    } else {
+                        if (!empty($pur_id_num)) $ref_label = 'PUR #' . $pur_id_num;
+                        $pur_subtotal = $row_debit;
+                    }
+
+                    $pur_rate_display = !empty($pur_rates) ? implode(', ', array_unique($pur_rates)) : '-';
+                    ?>
+                    <tr>
+                      <td class="text-center font-weight-bold"><?=$sr?></td>
+                      <td class="text-center font-weight-bold"><?=date('d-M-Y', strtotime($row['transaction_date']))?></td>
+                      <td class="text-center"><strong class="text-primary font-weight-bold"><?=htmlspecialchars($ref_label)?></strong></td>
+                      <td class="text-center font-weight-bold"><?=htmlspecialchars($fbr_inv_no ?: '-')?></td>
+                      <td class="text-center font-weight-bold"><?=htmlspecialchars($gd_number ?: '-')?></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td>
+                        <?php if (!empty($prod_names)): ?>
+                          <div class="item-title font-weight-bold"><?=htmlspecialchars(implode(', ', $prod_names))?></div>
+                        <?php elseif (!empty($fetchTP)): ?>
+                          <div class="item-title font-weight-bold">Tax Purchase Invoice</div>
+                        <?php elseif (!empty($fetchPur)): ?>
+                          <div class="item-title font-weight-bold">Purchase Invoice</div>
+                        <?php else: ?>
+                          <div class="item-title font-weight-bold"><?=str_replace('=', '<br/>', htmlspecialchars($row['transaction_remarks']))?></div>
+                        <?php endif; ?>
+
+                        <?php if (!empty($fetchTP['header_description'])): ?>
+                          <div class="item-meta"><?=htmlspecialchars($fetchTP['header_description'])?></div>
+                        <?php endif; ?>
+                        <?php if (!empty($fetchTP['remarks'])): ?>
+                          <div class="item-meta"><em><?=htmlspecialchars($fetchTP['remarks'])?></em></div>
+                        <?php endif; ?>
+                        <?php if (!empty($fetchTP['itax_236g_amount']) && floatval($fetchTP['itax_236g_amount']) > 0): ?>
+                          <div class="item-meta">236G Tax: <?=number_format(floatval($fetchTP['itax_236g_amount']))?> RS</div>
+                        <?php endif; ?>
+                        <?php if (!empty($fetchPur['purchase_narration'])): ?>
+                          <div class="item-meta"><em><?=htmlspecialchars($fetchPur['purchase_narration'])?></em></div>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-right font-weight-bold"><?=$pur_qty > 0 ? number_format($pur_qty, 2) : '-'?></td>
+                      <td class="text-right font-weight-bold"><?=$pur_rate_display?></td>
+                      <td class="text-right font-weight-bold"><?=$pur_subtotal > 0 ? number_format($pur_subtotal) : '-'?></td>
+                      <td class="text-center font-weight-bold"><?=$pur_tax_rate > 0 ? ($pur_tax_rate + 0) . '%' : '-'?></td>
+                      <td class="text-right font-weight-bold"><?=$pur_tax_amt > 0 ? number_format($pur_tax_amt) : '-'?></td>
+                      <td class="text-right">
+                        <?php if ($row_debit > 0): ?>
+                          <span class="text-primary font-weight-bold" style="font-size: 14px;"><?=number_format($row_debit)?></span>
+                        <?php else: ?>
+                          <span class="text-muted">-</span>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-right">
+                        <?php if ($row_credit > 0): ?>
+                          <span class="text-success font-weight-bold" style="font-size: 14px;"><?=number_format($row_credit)?></span>
+                        <?php else: ?>
+                          <span class="text-muted">-</span>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-right font-weight-bold" style="font-size: 14px; color: <?=$running_bal < 0 ? '#dc3545' : '#28a745'?>;">
+                        <?=number_format(abs($running_bal)) . $bal_suffix?>
+                      </td>
+                    </tr>
+                    <?php
+
+                elseif (($row['transaction_from'] ?? '') === 'voucher'):
+                    $vmeta = ledgerGetVoucherMeta($dbc, $row['transaction_id'], $customer, $customers_map);
+                    $v_id = $vmeta ? $vmeta['voucher_id'] : $row['transaction_id'];
+                    $v = $vmeta ? $vmeta['voucher'] : null;
+
+                    $cheque_html = '<span class="text-muted">-</span>';
+                    if ($vmeta && $vmeta['check_no'] !== '') {
+                        $cheque_html = '<div class="font-weight-bold text-dark">' . htmlspecialchars($vmeta['check_no']) . '</div>';
+                        $chk_sub = [];
+                        if ($vmeta['check_date'] !== '') $chk_sub[] = date('d-M-Y', strtotime($vmeta['check_date']));
+                        if ($vmeta['check_type'] !== '') $chk_sub[] = htmlspecialchars($vmeta['check_type']);
+                        if (!empty($chk_sub)) {
+                            $cheque_html .= '<div class="item-meta">' . implode(' &bull; ', $chk_sub) . '</div>';
+                        }
+                    }
+                    ?>
+                    <tr>
+                      <td class="text-center font-weight-bold"><?=$sr?></td>
+                      <td class="text-center font-weight-bold"><?=date('d-M-Y', strtotime($row['transaction_date']))?></td>
+                      <td class="text-center"><strong class="text-success font-weight-bold">VOU #<?=$v_id?></strong></td>
+                      <td class="text-center font-weight-bold"><?=($vmeta && $vmeta['fbr_display'] !== '') ? htmlspecialchars($vmeta['fbr_display']) : '-'?></td>
+                      <td class="text-center font-weight-bold">-</td>
+                      <td class="text-center"><?=$cheque_html?></td>
+                      <td>
+                        <div class="item-title text-success font-weight-bold">
+                          <?=($vmeta && $vmeta['direction'] === 'out') ? 'Debit / Adjustment' : 'Payment Paid'?>
+                        </div>
+                        <?php if ($vmeta && $vmeta['party_name'] !== ''): ?>
+                          <div class="item-meta">
+                            <?=($vmeta['direction'] === 'in') ? 'From Bank / Account: ' : 'To Account: '?>
+                            <strong><?=htmlspecialchars($vmeta['party_name'])?></strong>
+                          </div>
+                        <?php endif; ?>
+                        <?php if ($vmeta && ($vmeta['check_no'] !== '' || $vmeta['check_bank'] !== '' || $vmeta['check_date'] !== '')): ?>
+                          <div class="item-meta">
+                            <?php if ($vmeta['check_no'] !== ''): ?>Cheque #: <strong><?=htmlspecialchars($vmeta['check_no'])?></strong><?php endif; ?>
+                            <?php if ($vmeta['check_bank'] !== ''): ?> &bull; Bank: <?=htmlspecialchars($vmeta['check_bank'])?><?php endif; ?>
+                            <?php if ($vmeta['check_date'] !== ''): ?> &bull; Date: <?=date('d-M-Y', strtotime($vmeta['check_date']))?><?php endif; ?>
+                          </div>
+                        <?php endif; ?>
+                        <?php if (!empty($v['voucher_hint'])): ?>
+                          <div class="item-meta"><em><?=htmlspecialchars($v['voucher_hint'])?></em></div>
+                        <?php elseif (!empty($row['transaction_remarks'])): ?>
+                          <div class="item-meta"><?=str_replace('=', '<br/>', htmlspecialchars($row['transaction_remarks']))?></div>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-right">
+                        <?php if ($row_debit > 0): ?>
+                          <span class="text-primary font-weight-bold" style="font-size: 14px;"><?=number_format($row_debit)?></span>
+                        <?php else: ?>
+                          <span class="text-muted">-</span>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-right">
+                        <?php if ($row_credit > 0): ?>
+                          <span class="text-success font-weight-bold" style="font-size: 14px;"><?=number_format($row_credit)?></span>
+                        <?php else: ?>
+                          <span class="text-muted">-</span>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-right font-weight-bold" style="font-size: 14px; color: <?=$running_bal < 0 ? '#dc3545' : '#28a745'?>;">
+                        <?=number_format(abs($running_bal)) . $bal_suffix?>
+                      </td>
+                    </tr>
+                    <?php
+
+                else:
+                    ?>
+                    <tr>
+                      <td class="text-center font-weight-bold"><?=$sr?></td>
+                      <td class="text-center font-weight-bold"><?=date('d-M-Y', strtotime($row['transaction_date']))?></td>
+                      <td class="text-center font-weight-bold">#<?=$row['transaction_id']?></td>
+                      <td class="text-center font-weight-bold">-</td>
+                      <td class="text-center font-weight-bold">-</td>
+                      <td class="text-center">-</td>
+                      <td><?=str_replace('=', '<br/>', htmlspecialchars($row['transaction_remarks']))?></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-center"><span class="text-muted">-</span></td>
+                      <td class="text-right">
+                        <?php if ($row_debit > 0): ?>
+                          <span class="text-primary font-weight-bold" style="font-size: 14px;"><?=number_format($row_debit)?></span>
+                        <?php else: ?>
+                          <span class="text-muted">-</span>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-right">
+                        <?php if ($row_credit > 0): ?>
+                          <span class="text-success font-weight-bold" style="font-size: 14px;"><?=number_format($row_credit)?></span>
+                        <?php else: ?>
+                          <span class="text-muted">-</span>
+                        <?php endif; ?>
+                      </td>
+                      <td class="text-right font-weight-bold" style="font-size: 14px; color: <?=$running_bal < 0 ? '#dc3545' : '#28a745'?>;">
+                        <?=number_format(abs($running_bal)) . $bal_suffix?>
+                      </td>
+                    </tr>
+                    <?php
+                endif;
+              endwhile;
+            else:
+            ?>
+              <tr>
+                <td colspan="15" class="text-center py-4 text-muted">No Transaction Found</td>
+              </tr>
+            <?php endif; ?>
+          </tbody>
+          <tfoot>
+            <tr>
+              <td colspan="11"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Opening Balance</td>
+              <td colspan="2" class="h4 font-weight-bold mb-0 <?=$opening_balance < 0 ? 'text-danger' : 'text-success'?>" style="vertical-align: middle;"><?=number_format(abs($opening_balance)) . ledgerBalanceSuffix($opening_balance)?></td>
+            </tr>
+            <tr>
+              <td colspan="11"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Total Credits</td>
+              <td colspan="2" class="h4 text-info font-weight-bold mb-0" style="vertical-align: middle;"><?=number_format($total_debit)?></td>
+            </tr>
+            <tr>
+              <td colspan="11"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Total Debits</td>
+              <td colspan="2" class="h4 text-warning font-weight-bold mb-0" style="vertical-align: middle;"><?=number_format($total_credit)?></td>
+            </tr>
+            <tr>
+              <td colspan="11"></td>
+              <td colspan="2" align="right" class="font-weight-bold" style="font-size: 14px; vertical-align: middle;">Closing Balance</td>
+              <td colspan="2" class="h4 font-weight-bold mb-0 <?=$running_bal < 0 ? 'text-danger' : 'text-success'?>" style="vertical-align: middle;"><?=number_format(abs($running_bal)) . ledgerBalanceSuffix($running_bal)?></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </div>
+  </div>
+<?php 
           else:
             // ==========================================
-            // PREVIOUS DESIGN & LOGIC FOR SUPPLIER, BANK, ETC.
+            // LEGACY DESIGN & LOGIC FOR OTHER ACCOUNT TYPES
             // ==========================================
             if (!empty($_REQUEST['from_date']) AND !empty($_REQUEST['to_date'])) {
                   $sql = "SELECT * FROM transactions WHERE customer_id='$customer' AND transaction_add_date BETWEEN '".$_REQUEST['from_date']."' AND '".$_REQUEST['to_date']."' ";
